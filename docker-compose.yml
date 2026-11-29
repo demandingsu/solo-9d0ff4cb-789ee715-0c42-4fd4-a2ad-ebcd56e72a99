@@ -1,0 +1,14 @@
+services:
+  tile-api:
+    build: .
+    container_name: tile-restoration-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - tile-data:/data
+    environment:
+      TILE_DB_PATH: /data/tiles.db
+    restart: unless-stopped
+
+volumes:
+  tile-data:
