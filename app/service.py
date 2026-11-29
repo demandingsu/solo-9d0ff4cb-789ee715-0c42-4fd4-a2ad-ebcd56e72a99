@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from . import database as db
-from .solver import ConflictError, Solution, solve
+from .solver import ConflictError, PhotoBatchSession, PhotoClue, Solution, solve
 
 
 @dataclass
@@ -111,7 +111,20 @@ def add_clue(conn: sqlite3.Connection, payload: dict[str, Any]) -> ClueResult:
 
 
 def add_clues(conn: sqlite3.Connection, payloads: list[dict[str, Any]]) -> list[ClueResult]:
-    """批量录入：逐条试拼，冲突的退回，其余照常接收（互相冲突时只收先成立的一条）。"""
+    """批量录入：逐条试拼，冲突的退回，其余照常接收（互相冲突时只收先成立的一条）。
+
+    纯照片批次走增量试拼：整墙只在批次开始时通读求解一次，之后每张照片
+    只重算其所在拼块；混合批次维持逐条全量重拼，受理结果不变。
+    """
+    if payloads and all(p.get("clue_type") == "photo" for p in payloads):
+        return _add_photo_batch(conn, payloads)
+    return _add_clues_one_by_one(conn, payloads)
+
+
+def _add_clues_one_by_one(
+    conn: sqlite3.Connection, payloads: list[dict[str, Any]]
+) -> list[ClueResult]:
+    """逐条录入：每条都在全量线索上重新试拼（混合批次与单条入口沿用）。"""
     results: list[ClueResult] = []
     for payload in payloads:
         try:
@@ -121,6 +134,48 @@ def add_clues(conn: sqlite3.Connection, payloads: list[dict[str, Any]]) -> list[
                 ClueResult("invalid", str(payload.get("clue_type", "unknown")),
                            reason=f"缺少字段 {exc}")
             )
+    return results
+
+
+def _add_photo_batch(
+    conn: sqlite3.Connection, payloads: list[dict[str, Any]]
+) -> list[ClueResult]:
+    """纯照片批次的增量试拼：受理顺序、回执与落库结果和逐条全量重拼一致。"""
+    try:
+        session = PhotoBatchSession(
+            db.all_tile_ids(conn), db.load_fit_clues(conn), db.load_photo_clues(conn)
+        )
+    except ConflictError:
+        # 库内线索理论上恒自洽；万一不一致则退回逐条全量重拼，行为不变
+        return _add_clues_one_by_one(conn, payloads)
+
+    results: list[ClueResult] = []
+    for payload in payloads:
+        try:
+            tile = str(payload["tile"])
+            row = int(payload["row"])
+            col = int(payload["col"])
+            up_edge = int(payload["up_edge"])
+        except KeyError as exc:
+            results.append(ClueResult("invalid", "photo", reason=f"缺少字段 {exc}"))
+            continue
+        existing = db.find_photo_clue(conn, tile, row, col, up_edge)
+        if existing is not None:
+            results.append(ClueResult("duplicate", "photo", clue_id=existing["id"]))
+            continue
+        if tile not in session:
+            _ensure_tiles(conn, [tile])  # 新砖落库登记；照片退回后砖号照旧保留
+        new_id = db.insert_photo_clue(conn, tile, row, col, up_edge)
+        try:
+            session.try_add_photo(PhotoClue(id=new_id, tile=tile, row=row, col=col, up_edge=up_edge))
+        except ConflictError as exc:
+            # 退回新线索，保留原试拼（会话占格未变，后续仍按退回前计算）
+            db.delete_photo_clue(conn, new_id)
+            results.append(
+                ClueResult("conflict", "photo", conflict_tiles=exc.conflict_tiles, reason=exc.reason)
+            )
+        else:
+            results.append(ClueResult("accepted", "photo", clue_id=new_id))
     return results
 
 

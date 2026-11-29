@@ -24,6 +24,21 @@
   两条各自成立却互相冲突的线索只收先成立的一条；
 - 撤销照片线索后，失去照片锚定的拼块自动退回 relative 定位。
 
+## 批量录入的增量试拼
+
+`POST /api/clues/batch` 的**纯照片批次**走增量试拼：批次开始时通读整墙
+求解一次，之后每张照片只重算其所在拼块的绝对定位，再对照全局占格表
+（含本批刚接收照片推出的砖位）检查原墙同格冲突，不再遍历其余拼块；
+被退回的照片不占格，自动登记的砖号照旧保留。混合批次仍逐条全量重拼。
+两条路径的回执、落库数据与砖位结果完全一致（`tests/test_batch_photos.py`
+含随机对照测试）。
+
+开销对照（无关拼块增多时）：
+
+```bash
+.venv/bin/python scripts/bench_photo_batch.py
+```
+
 ## 启动
 
 ### Docker Compose（推荐）
@@ -87,9 +102,10 @@ curl localhost:8000/api/tiles/positions
 app/
   main.py       FastAPI 路由
   schemas.py    Pydantic 请求/响应模型
-  service.py    试拼-冲突回滚、撤销编排
-  solver.py     纯函数几何求解器（BFS 位姿传播 + 冲突检测）
+  service.py    试拼-冲突回滚、撤销编排；纯照片批次的增量试拼调度
+  solver.py     纯函数几何求解器（BFS 位姿传播 + 冲突检测 + 增量试拼会话）
   database.py   SQLite 建表与存取
-tests/          端到端测试（14 个用例）
+tests/          端到端测试（14 个用例）+ 批次增量试拼与新旧路径对照（7 个用例）
+scripts/        bench_photo_batch.py 批次试拼开销对照
 Dockerfile / docker-compose.yml
 ```
